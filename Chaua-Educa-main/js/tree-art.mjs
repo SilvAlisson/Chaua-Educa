@@ -2,61 +2,185 @@ import {TREE_WIDTH} from './forest-geometry.mjs';
 import {FOREST_ART} from './forest-art-data.mjs';
 import {images} from './assets.mjs';
 import {drawPackedSection} from './weather-art.mjs';
-import {winterOverlayStages} from './winter-vfx.mjs';
+import {drawTreeSnowOverlay, prewarmWinterVfx} from './winter-vfx.mjs';
+import {PERF_AB_VARIANT} from './perf-ab.mjs';
+import {activeProbe} from './perf-hooks.mjs';
 
+// Snow v4 metrics: zero offscreen cap rebuilds, zero stencil clips, compact GPU draws.
+export const snowCapMetrics = {
+ rebuilds: 0,
+ hits: 0,
+ directDraws: 0,
+ fullDraws: 0,
+ slicedDraws: 0
+};
 
-// Source sprites retain their authored proportions. Only an undecorated bark
-// strip extends toward the viewport edge; caps, knots and leaves never stretch.
-export function drawLivingTrunk(c, {x, y, upper = false, width = TREE_WIDTH, length = 900, variant = 0, time = 0, snow = 0, rain = 0}) {
+function recordSnowFirstDraw(c, asset, details, fn) {
+ const probe = activeProbe;
+ if (probe?.deep && probe.currentFrame && probe.game?.state === 'playing' && !probe.firstDraws.has(asset)) {
+  const op = 'winterCap.firstDrawCpu';
+  const drawAt = probe.begin(op);
+  fn();
+  const drawCpuMs = probe.end(op, drawAt, details);
+  probe.firstDraw(asset, drawCpuMs, details);
+  return;
+ }
+ fn();
+}
+
+// Repeat complete bark bands at the same scale as the authored cap.
+// A reflected pair has matching edges at every join. Tiles and patterns are
+// prepared once per source image/context, never rebuilt for each tree/frame.
+const barkTiles = new WeakMap();
+function barkTile(image, key, sx, sy, width, height, reverse) {
+ let entries = barkTiles.get(image);
+ if (!entries) { entries = new Map(); barkTiles.set(image, entries); }
+ if (entries.has(key)) return entries.get(key);
+ const canvas = typeof document !== 'undefined' ? document.createElement('canvas') : new OffscreenCanvas(Math.ceil(width), height * 2);
+ canvas.width = Math.ceil(width);
+ canvas.height = height * 2;
+ const c = canvas.getContext('2d');
+ for (let row = 0; row < 2; row++) {
+  const reflected = reverse ? row === 0 : row === 1;
+  c.save();
+  c.translate(0, row * height + (reflected ? height : 0));
+  if (reflected) c.scale(1, -1);
+  c.drawImage(image, sx, sy, width, height, 0, 0, canvas.width, height);
+  c.restore();
+ }
+ const tile = {canvas, width: canvas.width, height: canvas.height, patterns: new WeakMap()};
+ entries.set(key, tile);
+ return tile;
+}
+
+function fillBark(c, tile, x, join, width, scale, reach, upper) {
+ if (reach <= 0) return;
+ let pattern = tile.patterns.get(c);
+ if (!pattern) {
+  pattern = c.createPattern(tile.canvas, 'repeat');
+  if (!pattern) throw Error('Unable to prepare tree bark');
+  tile.patterns.set(c, pattern);
+ }
+ c.save();
+ c.translate(x, join);
+ c.scale(width / tile.width, upper ? -scale : scale);
+ c.fillStyle = pattern;
+ // The half-pixel overlap lies underneath the unchanged cap.
+ c.fillRect(0, -0.5 / scale, tile.width, (reach + 0.5) / scale);
+ c.restore();
+}
+
+function livingBark(image, kind, index, f) {
+ const height = 96, upper = kind === 'upper', splice = upper ? f.spliceY : f.spliceY - 1;
+ return barkTile(image, kind + '-' + index, f.rect[0] + f.core[0], f.rect[1] + (upper ? splice : splice - height), f.core[1] - f.core[0], height, !upper);
+}
+
+const wetVariantCaps = new WeakMap();
+function wetVariantCap(image) {
+ let canvas = wetVariantCaps.get(image);
+ if (canvas) return canvas;
+ canvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(256, 256) : document.createElement('canvas');
+ canvas.width = 256;
+ canvas.height = 256;
+ const c = canvas.getContext('2d');
+ drawPackedSection(c, 'wet', 'variants-0', 0, 0, 256, 256, 0, 0, 256, 256, {recordFirstDraw: false});
+ c.globalCompositeOperation = 'destination-in';
+ c.drawImage(image, 0, 0, 256, 256, 0, 0, 256, 256);
+ wetVariantCaps.set(image, canvas);
+ return canvas;
+}
+
+function variantBark(image, index) {
+ return barkTile(image, 'variant-' + index, (index % 2) * TREE_CELL + (TREE_CELL - TREE_CORE_WIDTH) / 2, Math.floor(index / 2) * TREE_CELL + TREE_SPLICES[index] - 96, TREE_CORE_WIDTH, 96, true);
+}
+
+function snowDisabled() {
+ return PERF_AB_VARIANT === 'snow-off' || PERF_AB_VARIANT === 'snow-mask-off';
+}
+
+// Caps, knots, branches and foliage retain the authored proportions.
+// Snow v4 renders progressive solid accumulation without clip(), stencils, or 85MB sheets.
+export function drawLivingTrunk(c, {x, y, upper = false, width = TREE_WIDTH, length = 900, variant = 0, time = 0, snow = 0, rain = 0, low = false}) {
  const kind = upper ? 'upper' : 'lower';
- const fullSnow = snow >= 1 - 1e-6;
+ const treeSnow = snowDisabled() ? 0 : Math.max(0, Math.min(1, Number.isFinite(snow) ? snow : 0));
+ const fullSnow = treeSnow >= 1 - 1e-6;
  const snowImg4 = fullSnow ? images.get(`trees-${kind}-snow-04`) : null;
- const image = snowImg4 || images.get(`trees-${kind}`);
- if (!image) return;
+ const barkImage = images.get(`trees-${kind}`);
+ const capImage = snowImg4 || barkImage;
+ if (!capImage || !barkImage) return;
 
- const f = FOREST_ART[kind][((variant % 4) + 4) % 4], s = width / (f.core[1] - f.core[0]);
- const [sx, sy] = f.rect, [cx, cy, cw, ch] = f.content;
- const px = x + (cx - f.anchor[0]) * s, py = y + (cy - f.anchor[1]) * s;
+ const variantIdx = ((variant % 4) + 4) % 4;
+ const f = FOREST_ART[kind][variantIdx];
+ const s = width / (f.core[1] - f.core[0]);
+ const sx = f.rect[0], sy = f.rect[1], cx = f.content[0], cy = f.content[1], cw = f.content[2];
+ const px = x + (cx - f.anchor[0]) * s;
+ const py = y + (cy - f.anchor[1]) * s;
  const coreLeft = x + (f.core[0] - f.anchor[0]) * s;
- const stripLeft = f.core[0], stripWidth = f.core[1] - f.core[0];
+ const bark = livingBark(barkImage, kind, variantIdx, f);
  const splice = upper ? f.spliceY : f.spliceY - 1;
- // Snow icicles may extend past original alpha bounds. Visual clip only.
- const snowyTipEnd=upper&&snow>0?Math.max(f.endY,Math.min(512,f.endY+30)):f.endY;
+ // Snow icicles on upper branches may extend past bare alpha bounds.
+ const snowyTipEnd = upper && treeSnow > 0 ? Math.max(f.endY, Math.min(512, f.endY + 30)) : f.endY;
  const join = y + (splice - f.anchor[1]) * s;
+
  if (upper) {
   const start = y - length;
-  if (join > start) c.drawImage(image, sx + stripLeft, sy + splice, stripWidth, 1, coreLeft, start, width, join - start + .5);
-  c.drawImage(image, sx + cx, sy + splice, cw, snowyTipEnd - splice, px, join, cw * s, (snowyTipEnd - splice) * s);
+  fillBark(c, bark, coreLeft, join, width, s, join - start, true);
+  if (snowImg4) {
+   snowCapMetrics.fullDraws++;
+   recordSnowFirstDraw(c, 'winter-cap:full-upper', {kind, full: true, variant: variantIdx}, () => {
+    c.drawImage(snowImg4, sx + cx, sy + splice, cw, snowyTipEnd - splice, px, join, cw * s, (snowyTipEnd - splice) * s);
+   });
+  } else {
+   c.drawImage(barkImage, sx + cx, sy + splice, cw, snowyTipEnd - splice, px, join, cw * s, (snowyTipEnd - splice) * s);
+  }
  } else {
   const end = y + length;
-  if (end > join) c.drawImage(image, sx + stripLeft, sy + splice, stripWidth, 1, coreLeft, join - .5, width, end - join + .5);
-  // Preserve the snow dome above the bare wood's y=20 content bound.
-  const capTop=snow>0?0:cy;
-  c.drawImage(image,sx+cx,sy+capTop,cw,splice-capTop,
-   px,y+(capTop-f.anchor[1])*s,cw*s,(splice-capTop)*s);
- }
-
- // Restrained wet detail on existing bark, near the visible trunk cap.
- if(rain>0){c.save();c.globalAlpha=rain*.42;
-  drawPackedSection(c,'wet',`${kind}-${((variant%4)+4)%4}`,cx,upper?splice:cy,cw,(upper?f.endY:splice)-(upper?splice:cy),px,upper?join:py,cw*s,((upper?f.endY:splice)-(upper?splice:cy))*s);c.restore();}
-
- // Crossfade between the EXISTING four transparent snowfall WebP layers.
- // Only the visible branch/cap is coated; a suspended tree must never gain
- // snow along the trunk section attached to the ceiling.
- if(snow>0&&!fullSnow){
-  const overlay=snowOverlay(kind,snow);
-  if(overlay){
-   if(upper)c.drawImage(overlay,sx+cx,sy+splice,cw,snowyTipEnd-splice,px,join,cw*s,(snowyTipEnd-splice)*s);
-   else c.drawImage(overlay,sx+cx,sy,cw,splice,px,y-f.anchor[1]*s,cw*s,splice*s);
+  fillBark(c, bark, coreLeft, join, width, s, end - join, false);
+  const capTop = treeSnow > 0 ? 0 : cy;
+  if (snowImg4) {
+   snowCapMetrics.fullDraws++;
+   recordSnowFirstDraw(c, 'winter-cap:full-lower', {kind, full: true, variant: variantIdx}, () => {
+    c.drawImage(snowImg4, sx + cx, sy + capTop, cw, splice - capTop, px, y + (capTop - f.anchor[1]) * s, cw * s, (splice - capTop) * s);
+   });
+  } else {
+   c.drawImage(barkImage, sx + cx, sy + capTop, cw, splice - capTop, px, y + (capTop - f.anchor[1]) * s, cw * s, (splice - capTop) * s);
   }
  }
 
- // Ambient snow flurries shedding gently from upper tree branches in winter
- if (upper && snow > 0.15) {
-  const shedFrame = Math.floor((time * 3 + variant * 1.5) % 6);
-  c.save();c.globalAlpha=Math.min(1,(snow-.15)*1.25);
-  drawPackedSection(c,'fx',`snow-${shedFrame}-${((variant%4)+4)%4}`,cx,splice,cw,f.endY-splice,px,join,cw*s,(f.endY-splice)*s);
+ if (rain > 0) {
+  c.save();
+  c.globalAlpha = rain * 0.42;
+  drawPackedSection(
+   c,
+   'wet',
+   `${kind}-${variantIdx}`,
+   cx,
+   upper ? splice : cy,
+   cw,
+   (upper ? f.endY : splice) - (upper ? splice : cy),
+   px,
+   upper ? join : py,
+   cw * s,
+   ((upper ? f.endY : splice) - (upper ? splice : cy)) * s
+  );
   c.restore();
+ }
+
+ // Continuous clip-free column reveal over the exposed branch surface only.
+ if (treeSnow > 0 && !snowImg4) {
+  const overlay = images.get(`trees-${kind}-overlay-04`);
+  if (overlay) {
+   const top = upper ? splice : 0;
+   const bottom = upper ? snowyTipEnd : splice;
+   const sourceH = bottom - top;
+   const destY = upper ? join : y - f.anchor[1] * s;
+   const cols = low ? 4 : 8;
+   snowCapMetrics.directDraws++;
+   recordSnowFirstDraw(c, `winter-cap:overlay-${kind}`, {kind, full: false, variant: variantIdx}, () => {
+    const drawn = drawTreeSnowOverlay(c, overlay, sx + cx, sy + top, cw, sourceH, px, destY, cw * s, sourceH * s, treeSnow, variantIdx, cols);
+    snowCapMetrics.slicedDraws += drawn;
+   });
+  }
  }
 }
 
@@ -65,13 +189,14 @@ export function drawLivingTrunk(c, {x, y, upper = false, width = TREE_WIDTH, len
 const TREE_CELL = 256;
 const TREE_CAP_Y = 8;
 const TREE_CORE_WIDTH = 128;
-const TREE_VARIANTS = ['rot', 'hollow', 'moss', 'vine'];
+const TREE_VARIANT_INDEX = Object.freeze({rot: 0, hollow: 1, moss: 2, vine: 3});
 const TREE_SPLICES = [181, 180, 180, 182];
 
-export function drawTreeVariant(c, x, y, upper, kind, breakAge, snow = 0, rain = 0, time = 0, visibleReach = 1000) {
+export function drawTreeVariant(c, x, y, upper, kind, breakAge, snow = 0, rain = 0, time = 0, visibleReach = 1000, low = false) {
  const image = images.get('tree-variants');
- const index = TREE_VARIANTS.indexOf(kind);
+ const index = TREE_VARIANT_INDEX[kind] ?? -1;
  if (!image || index < 0) return;
+
  const sx = (index % 2) * TREE_CELL;
  const sy = Math.floor(index / 2) * TREE_CELL;
  const scale = TREE_WIDTH / TREE_CORE_WIDTH;
@@ -79,54 +204,46 @@ export function drawTreeVariant(c, x, y, upper, kind, breakAge, snow = 0, rain =
  const join = (splice - TREE_CAP_Y) * scale;
  const left = -TREE_CELL * scale / 2;
 
+ const treeSnow = snowDisabled() || upper || breakAge !== undefined
+  ? 0
+  : Math.max(0, Math.min(1, Number.isFinite(snow) ? snow : 0));
+ const fullSnow = treeSnow >= 1 - 1e-6;
+ const snowImage = treeSnow > 0 ? images.get('tree-variants-snow') : null;
+
  c.save();
  c.translate(x, y);
  if (upper) c.scale(1, -1);
- if (breakAge === undefined || breakAge < .055) {
-  // Repeat a reflected bark band at native scale. Stretching a scanline
-  // turned grooves and moss into long vertical stripes on portrait screens.
-  const bandHeight = 96, tileHeight = bandHeight * scale;
-  // Culling is presentation-only: include a margin for fractional camera
-  // transforms and wood sway. When called without the flight camera,
-  // preserve the complete source drawing for screenshots/tests.
-  const reach=Math.max(join,Math.min(1000,Number.isFinite(visibleReach)?visibleReach:1000));
-  for (let pos = join - .5, tile = 0; pos < reach; pos += tileHeight, tile++) {
+ if (breakAge === undefined || breakAge < 0.055) {
+  const reach = Math.max(join, Math.min(1000, Number.isFinite(visibleReach) ? visibleReach : 1000));
+  fillBark(c, variantBark(image, index), -TREE_WIDTH / 2, join, TREE_WIDTH, scale, reach - join, false);
+
+  if (fullSnow && snowImage) {
+   snowCapMetrics.fullDraws++;
+   recordSnowFirstDraw(c, 'winter-cap:full-special', {kind: 'special', full: true, variant: index}, () => {
+    c.drawImage(snowImage, sx, sy, TREE_CELL, splice, left, -TREE_CAP_Y * scale, TREE_CELL * scale, splice * scale);
+   });
+  } else {
+   c.drawImage(image, sx, sy + TREE_CAP_Y, TREE_CELL, splice - TREE_CAP_Y, left, 0, TREE_CELL * scale, join);
+  }
+
+  if (rain > 0 && breakAge === undefined) {
    c.save();
-   c.translate(0, pos + (tile % 2 === 0 ? tileHeight : 0));
-   if (tile % 2 === 0) c.scale(1, -1);
-   c.drawImage(image, sx + (TREE_CELL - TREE_CORE_WIDTH) / 2, sy + splice - bandHeight,
-    TREE_CORE_WIDTH, bandHeight, -TREE_WIDTH / 2, 0, TREE_WIDTH, tileHeight + .5);
+   c.globalAlpha = rain * 0.42;
+   if (index === 0) c.drawImage(wetVariantCap(image), 0, TREE_CAP_Y, TREE_CELL, splice - TREE_CAP_Y, left, 0, TREE_CELL * scale, join);
+   else drawPackedSection(c, 'wet', `variants-${index}`, 0, TREE_CAP_Y, TREE_CELL, splice - TREE_CAP_Y, left, 0, TREE_CELL * scale, join);
    c.restore();
   }
-  c.drawImage(image, sx, sy + TREE_CAP_Y, TREE_CELL, splice - TREE_CAP_Y,
-   left, 0, TREE_CELL * scale, join);
 
-  // Material highlight remains local to the cap; the WebP silhouette stays intact.
-  if(rain>0&&breakAge===undefined)
-   {c.save();c.globalAlpha=rain*.42;drawPackedSection(c,'wet',`variants-${index}`,0,TREE_CAP_Y,TREE_CELL,splice-TREE_CAP_Y,left,0,TREE_CELL*scale,join);c.restore();}
-
-  // Snow variant transition
-  if (snow > 0 && breakAge === undefined) {
-   const snowImage = images.get('tree-variants-snow');
-   if (snowImage) {
-    c.save();
-    c.globalAlpha = Math.min(1, snow);
-    // Keep the original snowy cut face, but do not tile the snowy bark
-    // strip all the way to the ceiling: repeating it made vertical stripes.
-    // Upper trunks are turned upside down. Mirroring this white cut-face
-    // onto their underside would make snow adhere against gravity, so
-    // falling crystals are handled separately by drawSnowContact().
-    if (!upper) {
-     // Include the first 8px of cap snow while keeping the original wood anchor.
-     c.drawImage(snowImage,sx,sy,TREE_CELL,splice,
-      left,-TREE_CAP_Y*scale,TREE_CELL*scale,splice*scale);
-    }
-    c.restore();
-   }
+  if (treeSnow > 0 && !fullSnow && snowImage) {
+   const cols = low ? 4 : 8;
+   snowCapMetrics.directDraws++;
+   recordSnowFirstDraw(c, 'winter-cap:overlay-special', {kind: 'special', full: false, variant: index}, () => {
+    const drawn = drawTreeSnowOverlay(c, snowImage, sx, sy, TREE_CELL, splice, left, -TREE_CAP_Y * scale, TREE_CELL * scale, splice * scale, treeSnow, index, cols);
+    snowCapMetrics.slicedDraws += drawn;
+   });
   }
 
   if (breakAge !== undefined) {
-   // Primary fracture fissure
    c.beginPath();
    c.moveTo(-9, 6);
    c.lineTo(2, 23);
@@ -137,7 +254,6 @@ export function drawTreeVariant(c, x, y, upper, kind, breakAge, snow = 0, rain =
    c.lineWidth = 3.5;
    c.stroke();
 
-   // Branching structural cracks radiating along wood grain
    c.beginPath();
    c.moveTo(2, 23);
    c.lineTo(-14, 30);
@@ -151,7 +267,6 @@ export function drawTreeVariant(c, x, y, upper, kind, breakAge, snow = 0, rain =
    c.lineWidth = 1.8;
    c.stroke();
 
-   // Inner highlighted split lip for 3D wood relief
    c.beginPath();
    c.moveTo(-8, 8);
    c.lineTo(3, 24);
@@ -162,10 +277,8 @@ export function drawTreeVariant(c, x, y, upper, kind, breakAge, snow = 0, rain =
    c.stroke();
   }
  } else {
-  const elapsed = breakAge - .055;
-  c.globalAlpha *= Math.max(0, 1 - elapsed / .26);
-  // Shared jagged edges preserve the whole painted cap at the start of
-  // the break. Each piece rotates about its own center, with world gravity.
+  const elapsed = breakAge - 0.055;
+  c.globalAlpha *= Math.max(0, 1 - elapsed / 0.26);
   const edges = [-TREE_CELL * scale / 2, -19, 19, TREE_CELL * scale / 2];
   for (let i = 0; i < 3; i++) {
    const direction = i - 1;
@@ -177,22 +290,19 @@ export function drawTreeVariant(c, x, y, upper, kind, breakAge, snow = 0, rain =
    c.translate(-center, -join / 2);
    c.beginPath();
    c.moveTo(l, 0); c.lineTo(r, 0);
-   c.lineTo(r + (i < 2 ? 6 : 0), join * .3);
-   c.lineTo(r - (i < 2 ? 4 : 0), join * .65); c.lineTo(r, join);
-   c.lineTo(l, join); c.lineTo(l - (i > 0 ? 4 : 0), join * .65);
-   c.lineTo(l + (i > 0 ? 6 : 0), join * .3); c.closePath(); c.clip();
-   c.drawImage(image, sx, sy + TREE_CAP_Y, TREE_CELL, splice - TREE_CAP_Y,
-    left, 0, TREE_CELL * scale, join);
+   c.lineTo(r + (i < 2 ? 6 : 0), join * 0.3);
+   c.lineTo(r - (i < 2 ? 4 : 0), join * 0.65); c.lineTo(r, join);
+   c.lineTo(l, join); c.lineTo(l - (i > 0 ? 4 : 0), join * 0.65);
+   c.lineTo(l + (i > 0 ? 6 : 0), join * 0.3); c.closePath(); c.clip();
+   c.drawImage(image, sx, sy + TREE_CAP_Y, TREE_CELL, splice - TREE_CAP_Y, left, 0, TREE_CELL * scale, join);
    c.restore();
   }
 
-  // Estilhacos de madeira e farpas voadoras (wood splinters & flying debris)
   const isRot = kind === 'rot';
   const colors = isRot
    ? ['#2a180e', '#452b1a', '#6d4c33', '#3d522f', '#1f130b']
    : ['#3e2723', '#5d4037', '#8d6e63', '#a1887f', '#d7ccc8'];
 
-  // Soft wood dust / decay smoke puff at impact epicenter
   if (elapsed < 0.16) {
    const dustAlpha = (1 - elapsed / 0.16) * 0.30;
    c.save();
@@ -209,14 +319,13 @@ export function drawTreeVariant(c, x, y, upper, kind, breakAge, snow = 0, rain =
    c.restore();
   }
 
-  // Shower of dynamic sharp wooden splinters, slivers and chips
   for (let i = 0; i < 15; i++) {
-   const dir = (i % 2 === 0 ? 1 : -1);
+   const dir = i % 2 === 0 ? 1 : -1;
    const speedX = 42 + (i * 23) % 78;
    const speedY = -28 + (i * 31) % 82;
    const gravity = 720;
-   const sx = dir * speedX * elapsed;
-   const sy = (upper ? -1 : 1) * (speedY * elapsed + gravity * elapsed * elapsed);
+   const chipX = dir * speedX * elapsed;
+   const chipY = (upper ? -1 : 1) * (speedY * elapsed + gravity * elapsed * elapsed);
    const spin = dir * (4.5 + (i % 4) * 2.8) * elapsed;
    const len = 7 + (i % 5) * 3.2;
    const thick = 2.2 + (i % 3) * 1.2;
@@ -224,7 +333,7 @@ export function drawTreeVariant(c, x, y, upper, kind, breakAge, snow = 0, rain =
    const oy = 18 + (i * 17) % 52;
 
    c.save();
-   c.translate(ox + sx, oy + sy);
+   c.translate(ox + chipX, oy + chipY);
    c.rotate(spin);
    c.fillStyle = colors[i % colors.length];
    c.beginPath();
@@ -248,28 +357,48 @@ export function drawRefugeTree(c, r, support, time = 0, width = 215, footX = 7, 
  drawLivingTrunk(c, {x: rootX, y: top, width, length: 900, variant: 3, time, snow, rain});
 }
 
-const snowMixBuffers=new Map();
-export function prepareTreeWeather(){for(const kind of ['lower','upper'])snowOverlay(kind,0);}
-function snowOverlay(kind,amount){
- amount=Math.round(amount*256)/256;
- const level=Math.min(4,Math.max(0,amount*4)),base=Math.floor(level),fraction=level-base;
- const a=base?images.get(`trees-${kind}-overlay-0${base}`):null;
- const b=images.get(`trees-${kind}-overlay-0${Math.min(4,base+1)}`);
- if(!b)return a;
- let buffer=snowMixBuffers.get(kind);
- if(!buffer){
-  const canvas=typeof OffscreenCanvas!=='undefined'?new OffscreenCanvas(1024,1024):typeof document!=='undefined'?document.createElement('canvas'):null;
-  if(!canvas)return b;
-  canvas.width=1024;canvas.height=1024;buffer={canvas,c:canvas.getContext('2d'),amount:-1};snowMixBuffers.set(kind,buffer);
+export function prepareTreeWeather(context) {
+ const warmPattern = pattern => {
+  if (!context || !pattern) return;
+  context.save();
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.globalAlpha = 0.004;
+  context.fillStyle = pattern;
+  context.fillRect(0, 0, 1, 1);
+  context.restore();
+ };
+ const warmOverlay = key => {
+  const img = images.get(key);
+  if (!context || !img) return;
+  context.save();
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.globalAlpha = 0.004;
+  context.drawImage(img, 0, 0, 4, 4, 0, 0, 2, 2);
+  context.restore();
+ };
+ for (const kind of ['lower', 'upper']) {
+  const image = images.get('trees-' + kind);
+  if (image) FOREST_ART[kind].forEach((f, index) => {
+   const tile = livingBark(image, kind, index, f);
+   if (context) {
+    const pattern = context.createPattern(tile.canvas, 'repeat');
+    tile.patterns.set(context, pattern);
+    warmPattern(pattern);
+   }
+  });
+  warmOverlay(`trees-${kind}-overlay-04`);
+  warmOverlay(`trees-${kind}-snow-04`);
  }
- // The environmental cover advances once per simulation tick; all trunks reuse it.
- if(buffer.amount!==amount){
-  const c=buffer.c;c.clearRect(0,0,1024,1024);c.globalCompositeOperation='lighter';
-  for(const {stage,alpha} of winterOverlayStages(amount)){
-   const image=images.get(`trees-${kind}-overlay-0${stage}`);
-   if(image){c.globalAlpha=alpha;c.drawImage(image,0,0);}
+ const image = images.get('tree-variants');
+ if (image) wetVariantCap(image);
+ if (image) for (let index = 0; index < 4; index++) {
+  const tile = variantBark(image, index);
+  if (context) {
+   const pattern = context.createPattern(tile.canvas, 'repeat');
+   tile.patterns.set(context, pattern);
+   warmPattern(pattern);
   }
-  c.globalAlpha=1;c.globalCompositeOperation='source-over';buffer.amount=amount;
  }
- return buffer.canvas;
+ warmOverlay('tree-variants-snow');
+ prewarmWinterVfx(context);
 }

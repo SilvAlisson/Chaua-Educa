@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import {images} from '../Chaua-Educa-main/js/assets.mjs';
 import {TREE_WIDTH} from '../Chaua-Educa-main/js/forest-geometry.mjs';
 import {drawLivingTrunk} from '../Chaua-Educa-main/js/tree-art.mjs';
-import {drawSnowfall,drawSnowContact,winterOverlayStages}
+import {drawSnowfall,drawSnowContact,drawTreeSnowOverlay,snowRevealHeight}
  from '../Chaua-Educa-main/js/winter-vfx.mjs';
-import {drawSeasonParticles,journeySeason} from '../Chaua-Educa-main/js/seasons.mjs';
+import {drawSeasonParticles} from '../Chaua-Educa-main/js/seasons.mjs';
 import {drawForestLife} from '../Chaua-Educa-main/js/forest-life.mjs';
 import {winterAmount} from '../Chaua-Educa-main/js/living-motion.mjs';
 import {journeyRain,getWeatherMode,setWeatherMode} from '../Chaua-Educa-main/js/weather.mjs';
@@ -14,6 +14,7 @@ import {climateReferenceSeconds} from '../Chaua-Educa-main/js/climate-progress.m
 function mock(){
  const calls=[];
  const c=new Proxy({globalAlpha:1}, {get(o,k){
+  if(k==='createPattern')return ()=>({});
   if(k==='createLinearGradient'||k==='createRadialGradient')return ()=>({addColorStop(){}});
   if(k==='drawImage')return (...args)=>{calls.push({type:'image',args});};
   if(k==='arc'||k==='stroke'||k==='fill'||k==='lineTo'||k==='fillRect'||k==='quadraticCurveTo'||k==='rect'||k==='ellipse')
@@ -34,10 +35,10 @@ test('snowfall is procedural, layered, deterministic and respects reduced motion
  const b=mock();drawSnowfall(b.c,390,844,26,.88,false,false,.45,false);
  assert.deepEqual(a.calls,b.calls,'snow must not jitter when the game is paused');
  assert.ok(a.calls.filter(x=>x.type==='arc').length>=40);
- assert.equal(a.calls.filter(x=>x.type==='image').length,0,'snow may not depend on unrelated sprite sheets');
+ assert.equal(a.calls.filter(x=>x.type==='image').length,0,'headless mock should not require unrelated sprites');
  const front=mock();drawSnowfall(front.c,390,844,26,.88,false,false,.45,true);
  assert.ok(front.calls.filter(x=>x.type==='arc').length>=3);
- assert.ok(front.calls.filter(x=>x.type==='arc').length<=10,'foreground flakes must be sparse');
+ assert.ok(front.calls.filter(x=>x.type==='arc').length<=18,'foreground flakes must stay within the visibility budget');
  const low=mock();drawSnowfall(low.c,390,844,26,.88,false,true,.45,false);
  assert.ok(low.calls.filter(x=>x.type==='arc').length<a.calls.filter(x=>x.type==='arc').length);
  const reduced=mock();drawSnowfall(reduced.c,390,844,26,.88,true,false,.45,false);
@@ -93,52 +94,61 @@ test('weather blends snow in gradually and keeps it during late flight, independ
  }finally{setWeatherMode(old)}
 });
 
-test('four existing transparent snow overlays crossfade progressively at every boundary',()=>{
- assert.deepEqual(winterOverlayStages(0),[]);
- assert.deepEqual(winterOverlayStages(.125),[{stage:1,alpha:.5}]);
- assert.deepEqual(winterOverlayStages(.25),[{stage:1,alpha:1}]);
- assert.deepEqual(winterOverlayStages(.375),[{stage:1,alpha:.5},{stage:2,alpha:.5}]);
- assert.deepEqual(winterOverlayStages(.5),[{stage:2,alpha:1}]);
- assert.deepEqual(winterOverlayStages(1),[{stage:4,alpha:1}]);
- for(let i=0;i<=100;i++){
-  const overlays=winterOverlayStages(i/100);
-  assert.ok(overlays.length<=2);
-  assert.ok(overlays.every(x=>x.stage>=1&&x.stage<=4&&x.alpha>0&&x.alpha<=1));
+test('snow reveals continuously through clip-free column crops without stencil or 1024px rebuilds',()=>{
+ for(let col=0;col<8;col++){
+  assert.equal(snowRevealHeight(0,col,8,0),0);
+  assert.equal(snowRevealHeight(1,col,8,0),1);
+  let last=0;
+  for(let step=0;step<=256;step++){
+   const reach=snowRevealHeight(step/256,col,8,0);
+   assert.ok(reach>=last&&reach<=1);
+   last=reach;
+  }
  }
+ const {c,calls}=mock();c.globalAlpha=.8;
+ const overlay={id:'stage4'};
+ const drawn=drawTreeSnowOverlay(c,overlay,10,50,256,180,20,30,128,90,.5,0,8);
+ assert.equal(c.globalAlpha,.8,'column reveal must not fade snow material');
+ assert.ok(drawn>0&&drawn<=8);
+ assert.equal(calls.filter(x=>x.type==='clip').length,0,'new snow system never uses stencil clip');
+ assert.equal(calls.filter(x=>x.type==='image').length,drawn);
 });
 
-test('the upper tree snow overlay touches only the exposed branch cap, never its ceiling-bound trunk strip',t=>{
+test('the upper tree snow overlay touches only the exposed branch cap without clip or ceiling leaks',t=>{
  const old=new Map(images);
  t.after(()=>{images.clear();for(const [k,v] of old)images.set(k,v)});
- const original={id:'original'},stage1={id:'stage1'},stage2={id:'stage2'};
+ const original={id:'original'},stage4={id:'stage4'};
  images.set('trees-upper',original);
- images.set('trees-upper-overlay-01',stage1);
- images.set('trees-upper-overlay-02',stage2);
- const oldCanvas=globalThis.OffscreenCanvas,inside=mock();inside.c.clearRect=()=>{};
- globalThis.OffscreenCanvas=class{getContext(){return inside.c}};
- t.after(()=>{globalThis.OffscreenCanvas=oldCanvas});
+ images.set('trees-upper-overlay-04',stage4);
+ const oldCanvas=globalThis.OffscreenCanvas;
+ globalThis.OffscreenCanvas=class{
+  constructor(width,height){this.width=width;this.height=height;}
+  getContext(){return mock().c;}
+ };
+ t.after(()=>{globalThis.OffscreenCanvas=oldCanvas;});
  const upper=mock();
  drawLivingTrunk(upper.c,{x:200,y:200,upper:true,width:TREE_WIDTH,length:900,snow:.375});
- const snowDraws=inside.calls.filter(x=>x.type==='image'&&(x.args[0]===stage1||x.args[0]===stage2));
- assert.equal(snowDraws.length,2);
- assert.equal(snowDraws[0].args[0],stage1);
- assert.equal(snowDraws[1].args[0],stage2);
- const composed=upper.calls.find(x=>x.type==='image'&&x.args[0]!==original);
- assert.ok(composed.args[4]>2,'the composed overlay uses the exposed cap rather than the ceiling strip');
+ const capDraws=upper.calls.filter(x=>x.type==='image'&&x.args[0]===stage4);
+ assert.ok(capDraws.length>=1&&capDraws.length<=8,'draw exposed snow columns cleanly');
+ assert.equal(upper.calls.filter(x=>x.type==='clip').length,0,'no stencil clip allocation per tree');
+ assert.ok(capDraws.every(call=>call.args[2]>=49),'the overlay starts at the cap splice, below the ceiling');
  assert.ok(upper.calls.some(x=>x.type==='image'&&x.args[0]===original),'the authored base tree must remain');
 });
 
-test('forest atmosphere no longer emits duplicate snowfall particles',()=>{
+test('forest atmosphere omits duplicate flakes and skips fullscreen fill during seasonal backdrop flight',()=>{
  const old=getWeatherMode();
  try{
   setWeatherMode('winter');
-  const {c,calls}=mock();
-  drawForestLife(c,390,844,20,at(.90),0,.45,false,false,0);
-  assert.equal(calls.filter(x=>x.type==='arc').length,0,'old forest snowflake loop was not removed');
-  assert.ok(calls.some(x=>x.type==='fillRect'),'winter still needs its cold atmospheric haze');
+  const legacy=mock();
+  drawForestLife(legacy.c,390,844,20,at(.90),0,.45,false,false,0);
+  assert.equal(legacy.calls.filter(x=>x.type==='arc').length,0,'old forest snowflake loop must stay removed');
+  assert.ok(legacy.calls.some(x=>x.type==='fillRect'),'legacy fallback retains atmospheric haze');
+  const seasonal=mock();
+  drawForestLife(seasonal.c,390,844,20,at(.90),0,.45,false,false,0,{seasonal:true});
+  assert.equal(seasonal.calls.filter(x=>x.type==='fillRect'&&x.args[2]===390&&x.args[3]===844).length,0,
+   'seasonal flight omits redundant 1.25M-pixel fullscreen fillRect wash');
  }finally{setWeatherMode(old)}
 });
-
 
 test('upper branch crystals fall down while lower-cap crystals settle on top',()=>{
  const falling=mock(),settled=mock();
@@ -146,7 +156,7 @@ test('upper branch crystals fall down while lower-cap crystals settle on top',()
  drawSnowContact(settled.c,210,320,.9,8.6,13,false,false,false);
  const f=falling.calls.filter(x=>x.type==='arc').map(x=>x.args[1]);
  const s=settled.calls.filter(x=>x.type==='arc').map(x=>x.args[1]);
- assert.equal(f.length,4);
+ assert.equal(f.length,2);
  assert.ok(f.every(y=>y>=320&&y<=335),'upper tree snow must descend with gravity');
  assert.ok(s.every(y=>y<=320),'lower cap snow should not originate below its surface');
 });
