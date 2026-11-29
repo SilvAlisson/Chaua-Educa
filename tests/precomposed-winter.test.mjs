@@ -1,30 +1,50 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {resolvePerfVariant} from '../Chaua-Educa-main/js/perf-ab.mjs';
-import {precomposedSnowStage,winterCapFrame,PRECOMPOSED_SNOW_STAGES} from '../Chaua-Educa-main/js/precomposed-winter.mjs';
-import {WINTER_CAP_ART} from '../Chaua-Educa-main/js/winter-cap-data.mjs';
+import {ASSET_PATHS} from '../Chaua-Educa-main/js/assets.mjs';
+import {snowRevealHeight,drawTreeSnowOverlay} from '../Chaua-Educa-main/js/winter-vfx.mjs';
 
-test('precomposed snow is the default and legacy controls remain available',()=>{
- assert.equal(resolvePerfVariant(''),'precomposed-snow');
- assert.equal(resolvePerfVariant('?perf-ab=baseline'),'precomposed-snow');
- assert.equal(resolvePerfVariant('?perf-test=1&perf-ab=baseline'),'baseline');
+test('snow-v4 is the default and test-only modes remain gated behind perf-test=1',()=>{
+ assert.equal(resolvePerfVariant(''),'snow-v4');
+ assert.equal(resolvePerfVariant('?perf-ab=snow-off'),'snow-v4');
+ assert.equal(resolvePerfVariant('?perf-test=1&perf-ab=snow-off'),'snow-off');
 });
 
-test('sixteen snow levels progress in order and reserve full art for full cover',()=>{
- assert.equal(PRECOMPOSED_SNOW_STAGES,16);
- for(const [n,want] of [[-1,0],[0,0],[0.25,3],[0.5,7],[0.99,14],[1,15],[10,15],[NaN,0]])
-  assert.equal(precomposedSnowStage(n),want);
- for(let i=0;i<16;i++)assert.equal(precomposedSnowStage(i/15),i);
+test('legacy multi-megapixel winter-caps atlases are excluded from asset boot',()=>{
+ const keys=Object.keys(ASSET_PATHS);
+ assert.equal(keys.some(k=>k.startsWith('winter-caps-')),false,'boot must not load 85MB winter-caps sheets');
+ assert.ok(ASSET_PATHS['trees-lower-overlay-04']);
+ assert.ok(ASSET_PATHS['trees-upper-overlay-04']);
+ assert.ok(ASSET_PATHS['trees-lower-snow-04']);
+ assert.ok(ASSET_PATHS['trees-upper-snow-04']);
+ assert.ok(ASSET_PATHS['tree-variants-snow']);
 });
 
-test('all intermediate cap regions fit on their packed page',()=>{
- for(const kind of ['lower','upper','special']){
-  for(let level=1;level<16;level++)for(let variant=0;variant<4;variant++){
-   const frame=winterCapFrame(kind,level,variant);
-   if(level===15&&kind!=='special'){assert.equal(frame,undefined);continue;}
-   const [page,x,y,w,h]=frame;
-   const bounds=WINTER_CAP_ART.pages[page];
-   assert.ok(x>=2&&y>=2&&w>0&&h>0&&x+w+2<=bounds.width&&y+h+2<=bounds.height);
+test('smooth clip-free column reveal progresses strictly from 0 to 1 without gaps',()=>{
+ const draws=[];
+ const ctx={drawImage:(...args)=>draws.push(args)};
+ const overlay={id:'overlay'};
+ assert.equal(drawTreeSnowOverlay(ctx,overlay,0,0,256,180,0,0,128,90,0),0);
+ assert.equal(draws.length,0);
+ const n=drawTreeSnowOverlay(ctx,overlay,0,0,256,180,0,0,128,90,0.4,0,8);
+ assert.ok(n>0&&n<=8);
+ const [baseImg,bsx,bsy,bsw,bsh,bdx,bdy,bdw,bdh]=draws[0];
+ assert.equal(baseImg,overlay);
+ assert.ok(bsw>0&&bsh>0&&bdw>0&&bdh>0);
+ const fullSpanBase=Math.abs(bdw-128)<1e-6;
+ if(fullSpanBase){
+  assert.ok(Math.abs(bdx)<1e-9&&Math.abs(bdy)<1e-9);
+  for(let i=1;i<n;i++){
+   const [img,sx,sy,sw,sh,dx,dy,dw,dh]=draws[i];
+   assert.equal(img,overlay);
+   assert.ok(sw>0&&sh>0&&dw>0&&dh>0);
+   assert.ok(Math.abs(dy-(bdy+bdh))<1e-9,'fringe meets shared dome cleanly without vertical gap or overlap');
+   if(i>1)assert.ok(dx-(draws[i-1][5]+draws[i-1][7])>=-1e-9,'adjacent fringe columns never overlap');
   }
+ }else{
+  for(let i=1;i<n;i++)assert.ok(draws[i][5]-(draws[i-1][5]+draws[i-1][7])>=-1e-9,'columns stay ordered without overlap');
  }
+ draws.length=0;
+ assert.equal(drawTreeSnowOverlay(ctx,overlay,0,0,256,180,0,0,128,90,1,0,8),1);
+ assert.equal(snowRevealHeight(NaN),0);
 });

@@ -8,12 +8,11 @@ import {HAWK_ART} from './hawk-geometry.mjs';
 import {SeasonalBackdrop,drawSeasonParticles} from './seasons.mjs';
 import {activeProbe} from './perf-hooks.mjs';
 import {drawSnowfall,drawSnowContact,winterBreathSettings,prewarmWinterVfx} from './winter-vfx.mjs';
+import {PERF_AB_VARIANT} from './perf-ab.mjs';
 import {drawSnakeA2,snakeA2ArtScale,SNAKE_SHEET_KEYS,snakeA2Pose,snakeA2NeedsMirror,preloadSnakeA2,warmupSnakeA2,snakeA2HeadRect,snakePlacement} from './snake-a2.mjs';
 import {parrotAction,ACTION_TIMINGS} from './action-states.mjs';
 import {drawActionSheet,preloadActionSheets,ACTION_SHEET_DEFS} from './action-sheets.mjs';
-import {drawLivingTrunk,drawTreeVariant,drawRefugeTree,prepareTreeWeather,warmWinterCapPage} from './tree-art.mjs';
-import {WINTER_CAP_ART} from './winter-cap-data.mjs';
-import {PRECOMPOSED_SNOW_ACTIVE,PRECOMPOSED_SNOW_COMPACT_STAGES} from './precomposed-winter.mjs';
+import {drawLivingTrunk,drawTreeVariant,drawRefugeTree,prepareTreeWeather} from './tree-art.mjs';
 import {TREE_WIDTH} from './forest-geometry.mjs';
 import {SPRITES} from './sprite-data.mjs';
 import {birdAnimation,hawkAnimation} from './animation.mjs';
@@ -862,7 +861,6 @@ export class Renderer {
         // so wind drift and 8-stripe transitions blit 1:1 without bilinear rescaling.
         this.scaledForestCacheEnabled = true;
         this.cachedView = null;
-        this.winterCapWarmupIndex = 0;
         this._countdownWarmFrames = 0;
         this._skyGrads = null;
         this._homeWashGrad = null;
@@ -873,7 +871,7 @@ export class Renderer {
     initializeAssets() {
         this.ready = Promise.all([loadAssets(),preloadSnakeA2(),preloadActionSheets()]).then(async () => {
             resetTaskSlice();
-            prepareTreeWeather(this.c, { skipWinterCapGpuWarmup: true });
+            prepareTreeWeather(this.c);
             await yieldTaskSlice(5);
             const frozenFood = getFrozenFoodAtlas();
             // Warm up pickup, particle and HUD-label caches during asset load so first spawn never stalls.
@@ -917,14 +915,11 @@ export class Renderer {
             this.seasonalBackdrop=new SeasonalBackdrop();
             await yieldTaskSlice(5);
             // Prewarm active GPU surfaces incrementally so first-appearance textures
-            // (world, snakes, action sheets, rain, winter caps) never freeze countdown or mid-flight frames.
+            // (world, snakes, action sheets, rain, snow) never freeze countdown or mid-flight frames.
             for (const [key, img] of images) {
-                if (!img?._rasterized || key.startsWith('winter-caps-')) continue;
+                if (!img?._rasterized) continue;
                 warmSurface(img);
                 await yieldTaskSlice(5);
-            }
-            while (this.warmNextWinterCap()) {
-                await yieldTaskSlice(0);
             }
             prewarmRainWeather(this.c, this.w || 960, this.h || 640);
             prewarmWinterVfx(this.c);
@@ -967,15 +962,6 @@ export class Renderer {
             this.c.restore();
         });
         return this.ready;
-    }
-    warmNextWinterCap() {
-        const count = PRECOMPOSED_SNOW_COMPACT_STAGES
-            ? Math.max(0, (WINTER_CAP_ART.stagePages?.length || 1) - 1)
-            : WINTER_CAP_ART.pages.length;
-        if (!PRECOMPOSED_SNOW_ACTIVE || this.winterCapWarmupIndex >= count) return false;
-        const page = this.winterCapWarmupIndex++;
-        warmWinterCapPage(this.c, PRECOMPOSED_SNOW_COMPACT_STAGES ? page + 1 : page);
-        return true;
     }
     setQuality(level) {
         const next=level==='low'?'low':'high';
@@ -1374,7 +1360,7 @@ export class Renderer {
             }
             c.fill();c.restore();
         }
-        drawForestLife(c,w,h,time,seasonDistance??{elapsed:0,mode:'aventura',seed:0},rain,wind,reduced,this.decoration==='low',storm);
+        drawForestLife(c,w,h,time,seasonDistance??{elapsed:0,mode:'aventura',seed:0},rain,wind,reduced,this.decoration==='low',storm,{seasonal:!!seasonal});
         if(seasonal)drawSeasonParticles(c,images.get('season-particles'),w,h,time,seasonDistance,reduced,this.decoration==='low',wind,weatherMotion);
         drawJourneyFog(c, w, h, fog);
         drawJourneyRain(c, w, h, time, rain, reduced, this.decoration === 'low', storm, wind, rainSpeed,weatherMotion);
@@ -1481,9 +1467,10 @@ export class Renderer {
         const storm = journeyStorm(game, game.mode, game.tutorial);
         const fog = journeyFog(game, game.tutorial);
         const wind = journeyWind(game, game.mode, game.tutorial);
-        const snow = surfaceSnow(game);
+        const snowOff = PERF_AB_VARIANT === 'snow-off';
+        const snow = snowOff ? 0 : surfaceSnow(game);
         const wet = game.surfaceWeather?.wet ?? rain;
-        const winter = winterAmount(game);
+        const winter = snowOff ? 0 : winterAmount(game);
         const weatherMotion=this.weatherMotion.advance(sceneTime,{wind,storm,speed:game.speed||250,seed:`${game.seed}:${game.tutorial?'training':'flight'}`});
         const probe=activeProbe;
         const backgroundAt=probe?probe.begin('render.background'):0;
@@ -1827,8 +1814,10 @@ export class Renderer {
         const x = e.x + 29;
         const wind = reduced ? 0 : (renderBounds?.wind ?? journeyWind(game, game.mode, game.tutorial));
         const rain = game.surfaceWeather?.wet ?? (renderBounds?.rain ?? journeyRain(game, game.tutorial));
-        const snow = surfaceSnow(game);
-        const winter = renderBounds?.winter ?? winterAmount(game);
+        const snowOff = PERF_AB_VARIANT === 'snow-off';
+        const snow = snowOff ? 0 : surfaceSnow(game);
+        const winter = snowOff ? 0 : (renderBounds?.winter ?? winterAmount(game));
+        const low=this.decoration==='low';
         for (let sIdx = 0; sIdx < 2; sIdx++) {
             const upper = sIdx === 0;
             const side = upper ? 'top' : 'bottom';
@@ -1837,8 +1826,8 @@ export class Renderer {
             const broken = e.broken && e.brokenSide === side;
             if (broken && (reduced || !e.breakFx)) continue;
             if (e.fragileSide === side) {
-                drawTreeVariant(c, x, y, upper, e.fragileKind, broken ? e.breakFx.age : undefined, snow, rain, time, visibleReach);
-                if(!broken&&snow>.15)drawSnowContact(c,x,upper?y+4:y-18,snow,time,e.id||0,reduced,this.decoration==='low',upper);
+                drawTreeVariant(c, x, y, upper, e.fragileKind, broken ? e.breakFx.age : undefined, snow, rain, time, visibleReach, low);
+                if(!broken&&snow>.15)drawSnowContact(c,x,upper?y+4:y-18,snow,time,e.id||0,reduced,low,upper);
                 continue;
             }
             if (broken) continue;
@@ -1848,19 +1837,19 @@ export class Renderer {
                 c.save();
                 c.transform(1, 0, lean, 1, -lean * y, 0);
             }
-            if (e.decorSide === side) drawTreeVariant(c, x, y, upper, e.decorKind, undefined, snow, rain, time, visibleReach);
+            if (e.decorSide === side) drawTreeVariant(c, x, y, upper, e.decorKind, undefined, snow, rain, time, visibleReach, low);
             else this.trunk(`trunk-${variant}`, null, x, y, upper, time,
-                !upper && e.variant === 'branch' ? 3 : variant, snow, rain, visibleReach);
+                !upper && e.variant === 'branch' ? 3 : variant, snow, rain, visibleReach, low);
             if (lean) c.restore();
-            if(snow>.15)drawSnowContact(c,x,upper?y+4:y-18,snow,time,e.id||0,reduced,this.decoration==='low',upper);
+            if(snow>.15)drawSnowContact(c,x,upper?y+4:y-18,snow,time,e.id||0,reduced,low,upper);
             if(rain>.03&&!reduced)
                 drawSurfaceRainImpacts(c,x,upper?y+3:y-3,rain,time,e.id||0,
-                    this.decoration==='low',reduced);
-            if (!upper && e.snake) this.snake(e, reduced, snow, rain, time, this.decoration==='low', winter);
+                    low,reduced);
+            if (!upper && e.snake) this.snake(e, reduced, snow, rain, time, low, winter);
         }
     }
-    trunk(key,preset,x,y,flip,time=0,variant=0,snow=0,rain=0,length=1000){
-        drawLivingTrunk(this.c,{x,y,upper:flip,width:TREE_WIDTH,length,variant,time,snow,rain});
+    trunk(key,preset,x,y,flip,time=0,variant=0,snow=0,rain=0,length=1000,low=false){
+        drawLivingTrunk(this.c,{x,y,upper:flip,width:TREE_WIDTH,length,variant,time,snow,rain,low});
     }
     snake(wood,reduced,snow=0,rain=0,time=0,low=false,cold=snow){
         const s=wood.snake,place=snakePlacement(wood),c=this.c;

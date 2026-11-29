@@ -60,7 +60,7 @@ const fixedTestSeed=seedQuery!==null&&/^\d{1,10}$/.test(seedQuery)&&
  Number(seedQuery)<=0xffffffff?Number(seedQuery):null;
 const SCORE_KEYFRAMES = Object.freeze([{ transform: 'scale(1)' }, { transform: 'scale(1.16)' }, { transform: 'scale(1)' }]);
 const SCORE_ANIM_OPTS = Object.freeze({ duration: 240 });
-let lastHudTime = 0, sceneDirty = true, lastStaticKey = '', wasDocumentHidden = false, nextIdleWinterWarmAt = 0;
+let lastHudTime = 0, sceneDirty = true, lastStaticKey = '', wasDocumentHidden = false;
 function applyVisualQuality() {
     if(quality.mode==='auto')renderer.setAutomaticQuality(quality.level);
     else renderer.setQuality(quality.level);
@@ -774,9 +774,6 @@ function frame(time) {
     if(shouldRender){
         sceneDirty=false;lastStaticKey=staticKey;
         if (game.state === 'menu'){
-            if(assetsReady&&time>=nextIdleWinterWarmAt&&renderer.warmNextWinterCap()){
-                nextIdleWinterWarmAt=time+500;
-            }
             const homeAt=probe?probe.begin('render.home'):0;
             renderer.home(reducedMotion.matches ? 0 : time / 1000, reducedMotion.matches);
             if(probe)probe.end('render.home',homeAt);
@@ -844,7 +841,7 @@ async function prepareGameAssets(retry=false) {
     $('#btnStart').disabled=true;updateTrainingButton();updateChapterButtons();
     try {
         await (retry?renderer.initializeAssets():renderer.ready);
-        assetsReady=true;sceneDirty=true;nextIdleWinterWarmAt=performance.now()+900;$('#asset-status').hidden=true;
+        assetsReady=true;sceneDirty=true;$('#asset-status').hidden=true;
         $('#btnStart').disabled=$('#inputPlayer').value.trim().length<3;
     } catch(error) {
         $('#asset-status').textContent=`As artes não carregaram. Verifique a conexão e tente novamente. ${error.message}`;
@@ -902,9 +899,9 @@ function showSettings(fromPause=false){
     openDialog('#settings-dialog');
 }
 const PERF_LAB_PRESETS=Object.freeze({
-    'winter-default':{ab:'precomposed-snow',level:'deep',hz:60,replay:true,weather:'winter'},
-    'winter-compact':{ab:'winter-caps-compact-stages',level:'deep',hz:60,replay:true,weather:'winter'},
-    'storm-deep':{ab:'precomposed-snow',level:'deep',hz:60,replay:false,weather:'storm'}
+    'winter-default':{ab:'snow-v4',level:'deep',hz:60,replay:true,weather:'winter'},
+    'winter-compact':{ab:'snow-off',level:'deep',hz:60,replay:true,weather:'winter'},
+    'storm-deep':{ab:'snow-v4',level:'deep',hz:60,replay:false,weather:'storm'}
 });
 function syncPerfLabControls(){
     const details=$('#perf-lab-details');

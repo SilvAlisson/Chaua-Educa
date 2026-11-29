@@ -188,7 +188,7 @@ export class MatchPerformance {
    device:viewportInfo(renderer),
    match:{seed:c.seed,mode:c.mode,training:c.training,score:game.score,
     won:!!game.won,flightSeconds:round(game.elapsed||0),stage:game.stage},
-   snowCaps:{rebuilds:snowCapMetrics.rebuilds-c.snowStart.rebuilds,hits:snowCapMetrics.hits-c.snowStart.hits,directDraws:snowCapMetrics.directDraws-c.snowStart.directDraws},
+   snowCaps:{rebuilds:snowCapMetrics.rebuilds-c.snowStart.rebuilds,hits:snowCapMetrics.hits-c.snowStart.hits,directDraws:snowCapMetrics.directDraws-c.snowStart.directDraws,fullDraws:snowCapMetrics.fullDraws-c.snowStart.fullDraws,slicedDraws:snowCapMetrics.slicedDraws-c.snowStart.slicedDraws},
    endReason:reason,experiment:{perfAbVariant:PERF_AB_VARIANT},settings:{qualityMode:quality.mode,qualityLevel:quality.level,
     resolution:renderer.resolution,decoration:renderer.decoration},
    measurement:{eligibleOnly:'visible-focused-playing',deepInstrumentation:false,

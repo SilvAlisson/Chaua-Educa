@@ -33,18 +33,6 @@ for(const m of html.matchAll(/\b(?:src|href)="([^"]+)"/g)){
 for(const m of html.matchAll(/\b(?:for|aria-labelledby|aria-controls)="([^"]+)"/g))for(const id of m[1].split(/\s+/))if(!ids.has(id)&&!dynamicIds.has(id))fail(`Missing control/label: ${id}`);
 for(const m of read(cssPath).matchAll(/url\(['"]?([^)'"\s]+)['"]?\)/g))if(!m[1].startsWith('data:'))requireFile(resolve(dirname(cssPath),m[1]),'CSS URL');
 for(const p of Object.values(ASSET_PATHS))requireFile(resolve(js,p),'ASSET_PATHS');
-const winterArtDir=resolve(app,'assets/Seasons/Winter/Precomposed');
-const winterManifest=JSON.parse(read(resolve(winterArtDir,'manifest.json')));
-if(winterManifest.stages!==16)fail('Invalid winter stage count');
-for(const page of winterManifest.pages){
- const path=resolve(winterArtDir,page.file);requireFile(path,'packed winter caps');
- if(existsSync(path)&&hash(path)!==page.sha256)fail(`Corrupted winter cap page: ${page.file}`);
-}
-for(const page of winterManifest.stagePages||[]){
- if(!page)continue;
- const path=resolve(winterArtDir,page.file);requireFile(path,'packed winter stage cap');
- if(existsSync(path)&&hash(path)!==page.sha256)fail(`Corrupted winter stage cap page: ${page.file}`);
-}
 for(const def of Object.values(ACTION_SHEET_DEFS))requireFile(resolve(js,def.path),'action sheet');
 const sprites=JSON.parse(read(resolve(root,'scripts/spritesheets.manifest.json')));
 for(const entry of sprites.spritesheets){const p=resolve(root,entry.path);requireFile(p,'sprite integrity');if(existsSync(p)&&hash(p)!==entry.sha256)fail(`Changed original sprite: ${entry.path}`);}
